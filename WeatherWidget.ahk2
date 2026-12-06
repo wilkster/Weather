@@ -207,7 +207,7 @@ class Weather {
          this.RefreshData()
       } Else {
          MsgBox("You do not seem to be connected to the internet which is required for data")
-         SetTimer(this.cbUpdateData, this.Interval * 60000)
+         IdleTimer.Set(this.cbUpdateData, this.Interval * 60000)
       }
       OnExit this.SaveOnExit.bind(this)
       Sleep(100)
@@ -745,18 +745,18 @@ class Weather {
       hwnd := this.Gui.Hwnd
       If (this.IsScreenLocked()) {
          OutputDebug("WeatherWidget: Screen Is Locked, trying again in a minute")
-         SetTimer(this.cbUpdateData, -60000)         ; retry in a minute; a successful run restores the normal interval
+         IdleTimer.Set(this.cbUpdateData, -60000)         ; retry in a minute; a successful run restores the normal interval
          Return         
       }
       If !this.IsOnMonitor(hwnd) {
          OutputDebug("WeatherWidget: Window not on an attached monitor, trying again in a minute")
-         SetTimer(this.cbUpdateData, -60000)
+         IdleTimer.Set(this.cbUpdateData, -60000)
          Return
       }
       If ( Not this.hasInternet) {
          this.Ctl.updated.Text := "No Internet Connection"
          OutputDebug("No Internet connection detected, trying again in a minute")
-         SetTimer(this.cbUpdateData, -60000)         ; retry in a minute; a successful run restores the normal interval
+         IdleTimer.Set(this.cbUpdateData, -60000)         ; retry in a minute; a successful run restores the normal interval
          Return
       }
       ; Perform the query now
@@ -776,10 +776,10 @@ class Weather {
          }
          OutputDebug("WeatherWidget: Updated Weather and Air Quality for " this.userName " using model " this.Model)
          this.PruneMemory()
-         SetTimer(this.cbUpdateData, this.Interval * 60000)
+         IdleTimer.Set(this.cbUpdateData, this.Interval * 60000)
       } Else {
          OutputDebug("WeatherWidget: Query Failed, trying again in a minute")
-         SetTimer(this.cbUpdateData, -60000)
+         IdleTimer.Set(this.cbUpdateData, -60000)
       }
    }
    /**
@@ -1480,10 +1480,10 @@ SetupEventMonitoring() {
       Static WTS_SESSION_LOCK := 0x7, WTS_SESSION_UNLOCK := 0x8
       If (wParam = WTS_SESSION_LOCK) {
          OutputDebug("WeatherWidget: Session Change : Locked")
-         SetTimer(Weather.cbUpdateData, 0)
+         IdleTimer.Set(Weather.cbUpdateData, 0)
       } Else If (wParam = WTS_SESSION_UNLOCK) {
          OutputDebug("WeatherWidget: Session Change : Unlocked")
-         SetTimer(Weather.cbUpdateData, -2000)
+         IdleTimer.Set(Weather.cbUpdateData, -2000)
          SetTimer(Weather.cbRefreshMe, -8000)   ; let the display stack settle first
       }
    }
@@ -1500,7 +1500,7 @@ SetupEventMonitoring() {
       Static PBT_POWERSETTINGCHANGE := 0x8013
       Switch wParam {
          Case PBT_APMRESUMESUSPEND, PBT_APMRESUMEAUTOMATIC:
-            SetTimer(Weather.cbUpdateData, -15000)
+            IdleTimer.Set(Weather.cbUpdateData, -15000)
             SetTimer(Weather.cbRefreshMe, -5000)   ; let the display stack settle first
             OutputDebug("WeatherWidget: Resume from Standby")
          Case PBT_POWERSETTINGCHANGE: ; Monitor power times out
@@ -1521,10 +1521,10 @@ SetupEventMonitoring() {
             Switch state {
                Case 1 : ; Monitor power on
                   SetTimer(Weather.cbRefreshMe, -2000)   ; let the display stack settle first
-                  SetTimer(Weather.cbUpdateData, -6000)
+                  IdleTimer.Set(Weather.cbUpdateData, -6000)
                   OutputDebug("WeatherWidget: Monitor Power Coming back on")
                Case 0 : ; Monitor power off, prevent updates
-                  SetTimer(Weather.cbUpdateData, 0)
+                  IdleTimer.Set(Weather.cbUpdateData, 0)
                   OutputDebug("WeatherWidget: Monitor Power going off")
                Default :
             }
@@ -1540,7 +1540,7 @@ SetupEventMonitoring() {
     */
    cbDisplayChange(wParam, lParam, msg, hwnd) {
       SetTimer(Weather.cbRefreshMe, -8000)   ; let the display stack settle first
-      SetTimer(Weather.cbUpdateData, -2000)
+      IdleTimer.Set(Weather.cbUpdateData, -2000)
       Return
    }
    /**
@@ -1558,6 +1558,47 @@ SetupEventMonitoring() {
       OnMessage(WM_POWERBROADCAST, cbPowerChangeEvent,0)
       OnMessage(WM_WTSSESSION_CHANGE, cbSessionChange,0)
       OnMessage(WM_DISPLAYCHANGE, cbDisplayChange,0)   ; WM_DISPLAYCHANGE
+   }
+}
+
+/**
+ * Drop-in for SetTimer for long waits, backed by a native Win32 timer on A_ScriptHwnd.
+ * While any AHK SetTimer is enabled, AHK runs an internal 10 ms tick to check its timers,
+ * waking the process ~100 times a second even for a 30-minute timer. A native timer costs
+ * nothing while waiting; when it fires it starts a -1 AHK one-shot so the callback runs as a
+ * normal AHK thread, and AHK's tick stops again right after. Use one API per callback: don't
+ * also schedule the same function with SetTimer.
+ */
+class IdleTimer {
+   Static _cb := CallbackCreate((hwnd, msg, id, time) => IdleTimer._Fire(id), "F", 4)   ; TIMERPROC
+   Static _timers := Map()   ; id (ObjPtr of fn) -> {fn, once}
+   /**
+    * Start, restart or stop a timer, like SetTimer.
+    * @param {Func} fn Callback. The same object must be passed to restart or stop it.
+    * @param {Integer} ms Period in ms; negative runs once; 0 stops it.
+    */
+   Static Set(fn, ms) {
+      id := ObjPtr(fn)
+      If (!ms) {
+         DllCall("KillTimer", "Ptr", A_ScriptHwnd, "Ptr", id)
+         this._timers.Delete(id)
+         SetTimer(fn, 0)   ; also cancel a run that has fired but not started yet
+         Return
+      }
+      this._timers[id] := {fn: fn, once: ms < 0}
+      DllCall("SetTimer", "Ptr", A_ScriptHwnd, "Ptr", id, "UInt", Abs(ms), "Ptr", this._cb, "Ptr")   ; same id restarts it
+   }
+   Static _Fire(id) {
+      If !this._timers.Has(id) {
+         DllCall("KillTimer", "Ptr", A_ScriptHwnd, "Ptr", id)
+         Return
+      }
+      t := this._timers[id]
+      If (t.once) {
+         DllCall("KillTimer", "Ptr", A_ScriptHwnd, "Ptr", id)
+         this._timers.Delete(id)
+      }
+      SetTimer(t.fn, -1)
    }
 }
 
